@@ -4,6 +4,8 @@
 
 本项目实现字符级 **BiLSTM + Multi-Head Self-Attention + 手写 CRF** 的中文分词（BMES 标注），在 PKU（SIGHAN 2005）语料上训练与评估，并提供命令行与 GUI（CustomTkinter）两种使用方式。
 
+**远程仓库：** [github.com/LostSirius/BiLSTM-Attention-CRF](https://github.com/LostSirius/BiLSTM-Attention-CRF)
+
 ## 目录结构
 
 | 文件夹 | 说明 |
@@ -53,15 +55,3 @@ python gui_app.py
 ## 许可证
 
 本项目采用 **MIT License** 开源许可，详见仓库根目录 [`LICENSE`](LICENSE) 文件。
-
-## 推送到 GitHub
-
-1. 在 GitHub 新建仓库，名称可填 **「基于 BiLSTM-Attention-CRF 的中文分词系统」**（或英文如 `BiLSTM-Attention-CRF-Chinese-Segmentation`）。
-2. 在本项目根目录执行（将 `YOUR_USERNAME` 与仓库名换成你的）：
-
-```bash
-git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPO_NAME.git
-git push -u origin main
-```
-
-若 GitHub 默认分支为 `master`，可先执行 `git branch -M main` 再推送。
