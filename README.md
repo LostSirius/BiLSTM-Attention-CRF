@@ -12,7 +12,7 @@
 | `2-可执行文件/` | Windows 独立程序（体积较大，未纳入 Git，见下方说明） |
 | `3-测试样例/` | PKU 测试集与内置测试说明 |
 | `4-实验报告/` | `report.md` 与配图 |
-| `5-其他文件/` | 课程相关参考资料 |
+| `5-其他相关文件/` | 课程相关参考资料（课件等） |
 
 ## 环境要求
 
@@ -49,6 +49,18 @@ python gui_app.py
 ## 学术诚信
 
 本仓库内容仅用于课程作业展示与学习交流，转载请注明出处与课程信息。
+
+## 推送到 GitHub
+
+1. 在 GitHub 新建仓库，名称可填 **「基于 BiLSTM-Attention-CRF 的中文分词系统」**（或英文如 `BiLSTM-Attention-CRF-Chinese-Segmentation`）。
+2. 在本项目根目录执行（将 `YOUR_USERNAME` 与仓库名换成你的）：
+
+```bash
+git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPO_NAME.git
+git push -u origin main
+```
+
+若 GitHub 默认分支为 `master`，可先执行 `git branch -M main` 再推送。
 
 ## 许可证
 
