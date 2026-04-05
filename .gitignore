@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.so
+.venv/
+venv/
+.env
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PyInstaller 临时目录
+pyinstaller_build/
+pyinstaller_dist/
+
+# GitHub 单文件限制 100MB，预编译 exe 体积过大，请改用 Release 或自行打包
+2-可执行文件/*.exe
