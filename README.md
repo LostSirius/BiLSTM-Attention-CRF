@@ -50,6 +50,10 @@ python gui_app.py
 
 本仓库内容仅用于课程作业展示与学习交流，转载请注明出处与课程信息。
 
+## 许可证
+
+本项目采用 **MIT License** 开源许可，详见仓库根目录 [`LICENSE`](LICENSE) 文件。
+
 ## 推送到 GitHub
 
 1. 在 GitHub 新建仓库，名称可填 **「基于 BiLSTM-Attention-CRF 的中文分词系统」**（或英文如 `BiLSTM-Attention-CRF-Chinese-Segmentation`）。
@@ -61,7 +65,3 @@ git push -u origin main
 ```
 
 若 GitHub 默认分支为 `master`，可先执行 `git branch -M main` 再推送。
-
-## 许可证
-
-课程作业用途，如需开源许可请自行补充。
