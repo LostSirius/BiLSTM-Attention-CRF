@@ -1,43 +1,66 @@
-# 基于 BiLSTM-Attention-CRF 的中文分词系统
+# 中文分词 · BiLSTM-Attention-CRF
 
-> **同济大学 · 2025–2026 学年第二学期 · 《中文信息处理》课程作业**
+[![CPU 回归测试](https://github.com/LostSirius/BiLSTM-Attention-CRF/actions/workflows/ci.yml/badge.svg)](https://github.com/LostSirius/BiLSTM-Attention-CRF/actions/workflows/ci.yml)
 
-本项目实现字符级 **BiLSTM + Multi-Head Self-Attention + 手写 CRF** 的中文分词（BMES 标注），在 PKU（SIGHAN 2005）语料上训练与评估，并提供命令行与 GUI（CustomTkinter）两种使用方式。
+用 PyTorch 为中文句子划分词边界。仓库附带模型和词表，安装 PyTorch 后即可离线使用。随附模型在完整 PKU 测试集上的词级 **F1 为 0.9244**。
 
-**远程仓库：** [github.com/LostSirius/BiLSTM-Attention-CRF](https://github.com/LostSirius/BiLSTM-Attention-CRF)
+```text
+我们在同济大学学习中文信息处理。
+我们 / 在 / 同济大学 / 学习 / 中文 / 信息 / 处理 / 。
+```
 
-## 目录结构
+[快速开始](#快速开始) · [Python 接口](#python-接口) · [完整评估](#复核分词表现) · [自行训练](#自行训练) · [实验报告 PDF](4-实验报告/中文分词系统实验报告.pdf)
 
-| 文件夹 | 说明 |
-|:---|:---|
-| `1-源代码/` | Python 源码、`requirements.txt`、模型权重与训练数据 |
-| `3-测试样例/` | PKU 测试集与[内置测试说明](3-测试样例/测试样例说明.md) |
-| `4-实验报告/` | [中文分词系统实验报告（PDF）](4-实验报告/中文分词系统实验报告.pdf) |
-| `5-其他相关文件/` | 课程相关参考资料（课件等） |
-
-## 环境要求
-
-- Python 3.10+（推荐 3.12）
-- 依赖见 `1-源代码/requirements.txt`
+同济大学 2025–2026 学年第二学期《中文信息处理》课程作业。模型使用字符级 BiLSTM、多头自注意力和手写 CRF 预测 BMES 标签，再把字符合并成词。
 
 ## 快速开始
 
-仓库已包含模型权重和词表，可以直接分词。建议先创建并激活虚拟环境。从仓库根目录执行以下命令，后续示例均在 `1-源代码` 目录下运行。
+建议使用 Python 3.12 的独立虚拟环境，源码要求 Python 3.10 或更高版本。在 Windows 或 Linux 上用 CPU 运行示例，可以执行以下命令。
 
 ```bash
-cd 1-源代码
-python -m pip install -r requirements.txt
+git clone https://github.com/LostSirius/BiLSTM-Attention-CRF.git
+cd BiLSTM-Attention-CRF/1-源代码
+python -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+python predict.py --device cpu sentence "我们在同济大学学习中文信息处理。"
+```
 
-# 预期输出为 今天/天气/真/好
-python predict.py sentence "今天天气真好"
+预期输出的最后一行是 `分词结果: 我们/在/同济大学/学习/中文/信息/处理/。`。已有适用的 PyTorch 环境时，可直接执行最后一条命令。下文示例都在 `1-源代码` 目录中运行。
 
-# 按行分词，输入与输出必须是不同文件
-python predict.py file ../3-测试样例/pku_test.utf8 output.txt
+## Python 接口
 
-# 对比歧义和未登录词样例
+在交互式 Python 或自己的脚本中初始化一次，即可处理多个句子。程序默认在 `predict.py` 同级的 `checkpoints/` 中寻找模型和词表。
+
+```python
+from predict import Segmenter
+
+seg = Segmenter(device="cpu")
+print(seg.cut("研究生命的起源"))
+# ['研究', '生命', '的', '起源']
+
+for words in seg.cut_many(["今天天气真好", "", "研究生命的起源"]):
+    print(words)
+# ['今天', '天气', '真', '好']
+# []
+# ['研究', '生命', '的', '起源']
+```
+
+- `cut` 直接返回词列表，输入中原有的斜杠也会保留。首尾空白会去掉，空句返回 `[]`。
+- `cut_many` 接受字符串序列或逐行读取的文件对象。它默认每批处理 16 句，按原顺序逐句返回词列表。若句子较长，可将 `batch_size` 调小以节省内存。
+- 使用自己的模型时，传入 `Segmenter(model_dir="runs/pku", device="cpu")`。省略 `device` 时，有 CUDA 就使用 CUDA，否则使用 CPU。
+
+## 文件处理与图形界面
+
+输入文件使用 UTF-8 编码，每行一句。输出保留空行，输入与输出必须是不同文件。
+
+```bash
+python predict.py file ../3-测试样例/pku_test.utf8 output.txt --batch-size 16
+
+# 逐句输入，或查看歧义和未登录词样例
+python predict.py interactive
 python predict.py test
 
-# 启动图形界面
+# 安装完整依赖后启动图形界面
+python -m pip install -r requirements.txt
 python gui_app.py
 ```
 
@@ -45,20 +68,12 @@ python gui_app.py
 
 ```bash
 python predict.py --device cpu evaluate data/pku_test_gold.utf8
-python -m unittest -v
+python predict.py --device cpu evaluate data/pku_test_gold.utf8 --json
 ```
 
-第一条命令按词的起止位置统计全语料的精确率、召回率和 F1。第二条运行回归测试，覆盖 BMES 转换、跨越第 200 字的词、空语料和文件保护等情况。
+两条命令任选其一。评估要求每行一句、词间用空白分隔。程序逐句比较词的起止位置，汇总全语料的命中数后计算精确率、召回率和 F1。加 `--json` 后，标准输出只含 JSON，另附语料文件名、模型目录名、设备以及 Python 和 PyTorch 版本，便于保存并比较实验。
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行单元测试，跳过训练和完整语料评估。仅运行这些检查时，可在 Linux 的 Python 3.12 虚拟环境中只安装 CPU 版 PyTorch。
-
-```bash
-python -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
-python -m compileall -q *.py
-python -m unittest -v
-```
-
-使用仓库自带权重在 Python 3.12.7、PyTorch 2.7.0、CPU 上复核，两个口径使用相同模型和相同的 1,944 个非空句子。
+下表使用随附权重和 PKU（SIGHAN 2005）测试集，在 Python 3.12.7、PyTorch 2.7.0 和 CPU 上复核。两个口径使用相同的 1,944 个非空句子。
 
 | 评估范围 | 字符数 | 精确率 | 召回率 | F1 |
 |:---|---:|---:|---:|---:|
@@ -66,6 +81,8 @@ python -m unittest -v
 | 旧版每句最多 200 字 | 156,596 | 0.9315 | 0.9151 | 0.9232 |
 
 原有 192 句超过 200 字，截断会漏掉 16,137 字，还可能截断词。现在命令行、GUI 和训练后的独立测试都按完整句子评估。比较历史实验时请先核对评估范围，分数差异来自统计范围变化。
+
+运行 `python -m unittest -v` 可复核 BMES 转换、跨越第 200 字的词、分批预测、JSON 输出及文件保护。[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行这些测试，跳过训练和完整语料评估。
 
 ## 自行训练
 
@@ -81,6 +98,15 @@ python predict.py --model_dir runs/pku sentence "今天天气真好"
 ## 关于可执行文件
 
 `2-可执行文件/ChineseSegmenter.exe` 体积超过 GitHub 单文件上限（100MB），**默认不提交到本仓库**。若需分发，可自行用 PyInstaller 从 `gui_app.py` 打包，或通过 GitHub **Releases** 上传附件。
+
+## 课程资料
+
+| 目录 | 内容 |
+| --- | --- |
+| [1-源代码](1-源代码/) | [模型实现](1-源代码/model.py)、[分词入口](1-源代码/predict.py)、[训练脚本](1-源代码/train.py)、词表、权重与语料 |
+| [3-测试样例](3-测试样例/) | PKU 测试集与[内置测试说明](3-测试样例/测试样例说明.md) |
+| [4-实验报告](4-实验报告/) | [中文分词系统实验报告（PDF）](4-实验报告/中文分词系统实验报告.pdf) |
+| [5-其他相关文件](5-其他相关文件/) | 课程相关参考资料 |
 
 ## 学术诚信
 

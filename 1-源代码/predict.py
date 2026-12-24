@@ -3,23 +3,32 @@ predict.py — 预测脚本
 功能：加载训练好的模型进行单句预测、文件批量预测，以及内置测试样例评估。
 """
 
-import os
 import argparse
+import json
+import os
+import platform
+from collections.abc import Iterable, Iterator
+from itertools import islice
+from pathlib import Path
+
 import torch
-from typing import List
+from torch.nn.utils.rnn import pad_sequence
 
 from dataset import (
     Vocabulary,
     ID2TAG,
+    PAD_ID,
     bmes_to_words,
 )
 from model import BiLSTMAttentionCRF
+
+DEFAULT_MODEL_DIR = Path(__file__).resolve().with_name("checkpoints")
 
 
 # ======================== 模型加载 ========================
 
 def load_model(
-    model_dir: str = "checkpoints",
+    model_dir: str | Path = DEFAULT_MODEL_DIR,
     device_str: str = "auto",
 ):
     """加载已保存的模型和词表。"""
@@ -49,11 +58,58 @@ def load_model(
 
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
-    print(f"[INFO] 模型已加载 (设备: {device}, 词表大小: {len(vocab)})")
     return model, vocab, device
 
 
-# ======================== 单句预测 ========================
+# ======================== Python 分词接口 ========================
+
+def _cut_batch(batch: list[str], model, vocab, device) -> list[list[str]]:
+    """只填充非空句，避免向 LSTM 传入长度为零的序列。"""
+    results = [[] for _ in batch]
+    active = [(i, list(text)) for i, text in enumerate(map(str.strip, batch)) if text]
+    if not active:
+        return results
+
+    encoded = [
+        torch.tensor([vocab.encode(ch) for ch in chars], dtype=torch.long)
+        for _, chars in active
+    ]
+    ids = pad_sequence(encoded, batch_first=True, padding_value=PAD_ID).to(device)
+    paths = model.predict(ids, ids.ne(PAD_ID).float())
+    for (index, chars), path in zip(active, paths, strict=True):
+        results[index] = bmes_to_words(chars, [ID2TAG[t] for t in path])
+    return results
+
+
+def _iter_tokens(sentences: Iterable[str], model, vocab, device,
+                 batch_size: int) -> Iterator[list[str]]:
+    source = iter(sentences)
+    while batch := list(islice(source, batch_size)):
+        yield from _cut_batch(batch, model, vocab, device)
+
+
+def _check_batch_size(batch_size: int) -> None:
+    if not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size 必须为正整数")
+
+
+class Segmenter:
+    """加载一次模型，重复调用 cut 或流式处理多句。"""
+
+    def __init__(self, model_dir: str | Path = DEFAULT_MODEL_DIR, device: str = "auto"):
+        self.model, self.vocab, self.device = load_model(model_dir, device)
+
+    def cut(self, text: str) -> list[str]:
+        """返回词列表。首尾空白会被去掉，空句返回空列表。"""
+        return _cut_batch([text], self.model, self.vocab, self.device)[0]
+
+    def cut_many(self, sentences: Iterable[str], batch_size: int = 16) -> Iterator[list[str]]:
+        """按输入顺序逐句返回词列表，包括空句。"""
+        if isinstance(sentences, str):
+            raise TypeError("单个字符串请使用 cut，批量输入请传入字符串序列")
+        _check_batch_size(batch_size)
+        return _iter_tokens(sentences, self.model, self.vocab, self.device, batch_size)
+
 
 def segment_sentence(
     sentence: str,
@@ -62,22 +118,8 @@ def segment_sentence(
     device: torch.device,
     separator: str = "/",
 ) -> str:
-    """
-    对单个句子进行分词，返回以 '/' 分隔的分词结果。
-    """
-    chars = list(sentence.strip())
-    if not chars:
-        return ""
-
-    char_ids = [vocab.encode(ch) for ch in chars]
-    char_ids_tensor = torch.tensor([char_ids], dtype=torch.long, device=device)
-    mask = torch.ones(1, len(chars), dtype=torch.float, device=device)
-
-    pred_tags = model.predict(char_ids_tensor, mask)[0]
-    tag_names = [ID2TAG[t] for t in pred_tags]
-
-    words = bmes_to_words(chars, tag_names)
-    return separator.join(words)
+    """返回分隔符连接的单句结果，默认使用斜杠。"""
+    return separator.join(_cut_batch([sentence], model, vocab, device)[0])
 
 
 # ======================== 文件预测 ========================
@@ -89,21 +131,19 @@ def segment_file(
     vocab: Vocabulary,
     device: torch.device,
     separator: str = "/",
+    batch_size: int = 16,
 ) -> int:
     """对输入文件逐行分词并写入输出文件。"""
     if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
         raise ValueError("输入和输出必须是不同文件，以免覆盖原始文本")
+    _check_batch_size(batch_size)
     count = 0
     with open(input_path, "r", encoding="utf-8") as fin, \
          open(output_path, "w", encoding="utf-8") as fout:
-        for line in fin:
-            line = line.strip()
-            if not line:
-                fout.write("\n")
-                continue
-            result = segment_sentence(line, model, vocab, device, separator)
-            fout.write(result + "\n")
-            count += 1
+        for words in _iter_tokens(fin, model, vocab, device, batch_size):
+            fout.write(separator.join(words) + "\n")
+            if words:
+                count += 1
     return count
 
 
@@ -198,7 +238,7 @@ def interactive_mode(
 
 def main():
     parser = argparse.ArgumentParser(description="BiLSTM-Attention-CRF 中文分词预测")
-    parser.add_argument("--model_dir", type=str, default="checkpoints", help="模型目录")
+    parser.add_argument("--model_dir", type=Path, default=DEFAULT_MODEL_DIR, help="模型目录")
     parser.add_argument("--device", type=str, default="auto", help="设备 (auto/cpu/cuda)")
 
     subparsers = parser.add_subparsers(dest="command")
@@ -211,26 +251,34 @@ def main():
     file_parser = subparsers.add_parser("file", help="文件批量预测")
     file_parser.add_argument("input", type=str, help="输入文件路径")
     file_parser.add_argument("output", type=str, help="输出文件路径")
+    file_parser.add_argument("--batch-size", type=int, default=16, help="每批句数，默认 16")
 
     # 内置测试
     subparsers.add_parser("test", help="运行内置测试样例")
 
     eval_parser = subparsers.add_parser("evaluate", help="在完整金标准分词语料上评估 P/R/F1")
     eval_parser.add_argument("gold", help="每行一句、词间以空白分隔的 UTF-8 测试文件")
+    eval_parser.add_argument("--json", action="store_true", help="将指标和运行环境以 JSON 写入标准输出")
 
     # 交互式
     subparsers.add_parser("interactive", help="交互式分词")
 
     args = parser.parse_args()
 
-    model, vocab, device = load_model(args.model_dir, args.device)
+    try:
+        model, vocab, device = load_model(args.model_dir, args.device)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.command != "evaluate" or not args.json:
+        print(f"[INFO] 模型已加载 (设备: {device}, 词表大小: {len(vocab)})")
 
     if args.command == "sentence":
         result = segment_sentence(args.text, model, vocab, device)
         print(f"分词结果: {result}")
     elif args.command == "file":
         try:
-            count = segment_file(args.input, args.output, model, vocab, device)
+            count = segment_file(args.input, args.output, model, vocab, device,
+                                 batch_size=args.batch_size)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(f"[INFO] {count} 句分词结果已写入: {args.output}")
@@ -241,6 +289,16 @@ def main():
             metrics = evaluate_corpus(model, vocab, device, args.gold)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+        if args.json:
+            print(json.dumps({
+                **metrics,
+                "corpus": Path(args.gold).name,
+                "model_dir": args.model_dir.resolve().name,
+                "device": str(device),
+                "python": platform.python_version(),
+                "torch": torch.__version__,
+            }, indent=2))
+            return
         print(f"完整测试集: {metrics['sentences']} 句, {metrics['characters']} 字")
         print(f"Precision: {metrics['precision']:.4f}  Recall: {metrics['recall']:.4f}  F1: {metrics['f1']:.4f}")
     elif args.command == "test":
