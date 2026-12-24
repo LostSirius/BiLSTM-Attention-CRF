@@ -11,9 +11,8 @@
 | 文件夹 | 说明 |
 |:---|:---|
 | `1-源代码/` | Python 源码、`requirements.txt`、模型权重与训练数据 |
-| `2-可执行文件/` | Windows 独立程序（体积较大，未纳入 Git，见下方说明） |
-| `3-测试样例/` | PKU 测试集与内置测试说明 |
-| `4-实验报告/` | `report.md` 与配图 |
+| `3-测试样例/` | PKU 测试集与[内置测试说明](3-测试样例/测试样例说明.md) |
+| `4-实验报告/` | [中文分词系统实验报告（PDF）](4-实验报告/中文分词系统实验报告.pdf) |
 | `5-其他相关文件/` | 课程相关参考资料（课件等） |
 
 ## 环境要求
@@ -23,26 +22,61 @@
 
 ## 快速开始
 
+仓库已包含模型权重和词表，可以直接分词。建议先创建并激活虚拟环境。从仓库根目录执行以下命令，后续示例均在 `1-源代码` 目录下运行。
+
 ```bash
 cd 1-源代码
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
-# 训练（示例）
-python train.py --train_file data/pku_training.utf8 \
-                --test_file data/pku_test_gold.utf8 \
-                --epochs 10 --batch_size 128
-
-# 单句分词
+# 预期输出为 今天/天气/真/好
 python predict.py sentence "今天天气真好"
 
-# 内置歧义 / OOV 测试
+# 按行分词，输入与输出必须是不同文件
+python predict.py file ../3-测试样例/pku_test.utf8 output.txt
+
+# 对比歧义和未登录词样例
 python predict.py test
 
-# GUI
+# 启动图形界面
 python gui_app.py
 ```
 
-详细说明见 `4-实验报告/report.md` 第 4.6 节。
+## 复核分词表现
+
+```bash
+python predict.py --device cpu evaluate data/pku_test_gold.utf8
+python -m unittest -v
+```
+
+第一条命令按词的起止位置统计全语料的精确率、召回率和 F1。第二条运行回归测试，覆盖 BMES 转换、跨越第 200 字的词、空语料和文件保护等情况。
+
+[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行单元测试，跳过训练和完整语料评估。仅运行这些检查时，可在 Linux 的 Python 3.12 虚拟环境中只安装 CPU 版 PyTorch。
+
+```bash
+python -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+python -m compileall -q *.py
+python -m unittest -v
+```
+
+使用仓库自带权重在 Python 3.12.7、PyTorch 2.7.0、CPU 上复核，两个口径使用相同模型和相同的 1,944 个非空句子。
+
+| 评估范围 | 字符数 | 精确率 | 召回率 | F1 |
+|:---|---:|---:|---:|---:|
+| 完整 PKU 测试集 | 172,733 | 0.9324 | 0.9165 | 0.9244 |
+| 旧版每句最多 200 字 | 156,596 | 0.9315 | 0.9151 | 0.9232 |
+
+原有 192 句超过 200 字，截断会漏掉 16,137 字，还可能截断词。现在命令行、GUI 和训练后的独立测试都按完整句子评估。比较历史实验时请先核对评估范围，分数差异来自统计范围变化。
+
+## 自行训练
+
+```bash
+python train.py --train_file data/pku_training.utf8 --test_file data/pku_test_gold.utf8 --epochs 10 --batch_size 128 --seed 42 --model_dir runs/pku
+python predict.py --model_dir runs/pku sentence "今天天气真好"
+```
+
+- 训练默认写入 `runs/default`，预测和 GUI 默认读取随仓库提供的 `checkpoints`。重复训练会覆盖同一输出目录的模型和词表，请为需要保留的实验分别指定目录。
+- 省略 `--train_file` 会使用 50 句内置演示语料。显式指定的语料文件必须存在。训练集和验证集的长度上限由 `--max_len` 控制，默认 200 字。
+- `--seed` 控制随机划分和模型初始化。跨设备或 PyTorch 版本运行时，结果可能有所不同。
 
 ## 关于可执行文件
 

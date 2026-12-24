@@ -11,16 +11,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import torch
-import numpy as np
 import matplotlib
 matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-from dataset import Vocabulary, ID2TAG, bmes_to_words, TAG2ID, read_corpus, \
-    build_vocab_from_data, SegmentationDataset, collate_fn
-from model import BiLSTMAttentionCRF, NUM_TAGS
-from torch.utils.data import DataLoader
+from dataset import Vocabulary, ID2TAG, bmes_to_words
+from model import BiLSTMAttentionCRF
+from predict import segment_file
 
 
 def _get_base_dir():
@@ -304,7 +302,7 @@ class SegmentationApp(ctk.CTk):
             self.progress.set(0.4)
             self._log(f"词表已加载: {len(self.vocab)} 字符")
 
-            checkpoint = torch.load(model_path, map_location=self.device, weights_only=False)
+            checkpoint = torch.load(model_path, map_location=self.device, weights_only=True)
             config = checkpoint["config"]
             self.progress.set(0.6)
 
@@ -329,8 +327,8 @@ class SegmentationApp(ctk.CTk):
 
         except Exception as e:
             self._log(f"模型加载失败: {e}")
-            self.after(0, lambda: self.status_label.configure(
-                text=f"  加载失败: {e}", text_color=COLORS["red"]))
+            self.after(0, lambda msg=str(e): self.status_label.configure(
+                text=f"  加载失败: {msg}", text_color=COLORS["red"]))
 
     def _find_model_dir(self):
         ckpt = _find_resource(os.path.join("checkpoints", "best_model.pt"))
@@ -515,15 +513,15 @@ class SegmentationApp(ctk.CTk):
         threading.Thread(target=self._do_evaluate, args=(test_file,), daemon=True).start()
 
     def _do_evaluate(self, test_file):
-        from train import evaluate_f1
+        from train import evaluate_corpus
 
         t0 = time.perf_counter()
-        test_data = read_corpus(test_file)
-        test_dataset = SegmentationDataset(test_data, self.vocab, max_len=200)
-        test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, collate_fn=collate_fn)
-
-        self._log(f"测试集: {len(test_data)} 句")
-        metrics = evaluate_f1(self.model, test_loader, self.device)
+        try:
+            metrics = evaluate_corpus(self.model, self.vocab, self.device, test_file)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.after(0, lambda msg=str(exc): messagebox.showerror("评估失败", msg))
+            return
+        self._log(f"完整测试集: {metrics['sentences']} 句, {metrics['characters']} 字")
         elapsed = time.perf_counter() - t0
         self._log(f"评估完成: P={metrics['precision']:.4f} R={metrics['recall']:.4f} F1={metrics['f1']:.4f} ({elapsed:.1f}s)")
 
@@ -594,24 +592,13 @@ class SegmentationApp(ctk.CTk):
 
     def _do_file_batch(self, input_path, output_path):
         t0 = time.perf_counter()
-        count = 0
-
-        with open(input_path, "r", encoding="utf-8") as fin, \
-             open(output_path, "w", encoding="utf-8") as fout:
-            for line in fin:
-                line = line.strip()
-                if not line:
-                    fout.write("\n")
-                    continue
-                chars = list(line)
-                char_ids = [self.vocab.encode(ch) for ch in chars]
-                char_ids_t = torch.tensor([char_ids], dtype=torch.long, device=self.device)
-                mask = torch.ones(1, len(chars), dtype=torch.float, device=self.device)
-                pred = self.model.predict(char_ids_t, mask)[0]
-                tag_names = [ID2TAG[t] for t in pred]
-                words = bmes_to_words(chars, tag_names)
-                fout.write("  ".join(words) + "\n")
-                count += 1
+        try:
+            count = segment_file(
+                input_path, output_path, self.model, self.vocab, self.device, separator="  "
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.after(0, lambda msg=str(exc): messagebox.showerror("文件分词失败", msg))
+            return
 
         elapsed = time.perf_counter() - t0
         self._log(f"文件处理完成: {count} 句, 耗时 {elapsed:.1f}s -> {output_path}")

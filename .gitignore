@@ -7,6 +7,8 @@ __pycache__/
 .venv/
 venv/
 .env
+/1-源代码/runs/
+/1-源代码/output.txt
 
 # IDE
 .idea/

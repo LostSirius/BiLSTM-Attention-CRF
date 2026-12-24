@@ -4,19 +4,14 @@ predict.py — 预测脚本
 """
 
 import os
-import sys
 import argparse
 import torch
 from typing import List
 
 from dataset import (
     Vocabulary,
-    TAG2ID,
     ID2TAG,
     bmes_to_words,
-    sentence_to_bmes,
-    UNK_ID,
-    PAD_ID,
 )
 from model import BiLSTMAttentionCRF
 
@@ -40,7 +35,7 @@ def load_model(
         raise FileNotFoundError(f"模型文件不存在: {model_path}")
 
     vocab = Vocabulary.load(vocab_path)
-    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
+    checkpoint = torch.load(model_path, map_location=device, weights_only=True)
     config = checkpoint["config"]
 
     model = BiLSTMAttentionCRF(
@@ -65,6 +60,7 @@ def segment_sentence(
     model: BiLSTMAttentionCRF,
     vocab: Vocabulary,
     device: torch.device,
+    separator: str = "/",
 ) -> str:
     """
     对单个句子进行分词，返回以 '/' 分隔的分词结果。
@@ -81,7 +77,7 @@ def segment_sentence(
     tag_names = [ID2TAG[t] for t in pred_tags]
 
     words = bmes_to_words(chars, tag_names)
-    return "/".join(words)
+    return separator.join(words)
 
 
 # ======================== 文件预测 ========================
@@ -92,8 +88,12 @@ def segment_file(
     model: BiLSTMAttentionCRF,
     vocab: Vocabulary,
     device: torch.device,
-):
+    separator: str = "/",
+) -> int:
     """对输入文件逐行分词并写入输出文件。"""
+    if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
+        raise ValueError("输入和输出必须是不同文件，以免覆盖原始文本")
+    count = 0
     with open(input_path, "r", encoding="utf-8") as fin, \
          open(output_path, "w", encoding="utf-8") as fout:
         for line in fin:
@@ -101,9 +101,10 @@ def segment_file(
             if not line:
                 fout.write("\n")
                 continue
-            result = segment_sentence(line, model, vocab, device)
+            result = segment_sentence(line, model, vocab, device, separator)
             fout.write(result + "\n")
-    print(f"[INFO] 分词结果已写入: {output_path}")
+            count += 1
+    return count
 
 
 # ======================== 内置测试样例 ========================
@@ -214,6 +215,9 @@ def main():
     # 内置测试
     subparsers.add_parser("test", help="运行内置测试样例")
 
+    eval_parser = subparsers.add_parser("evaluate", help="在完整金标准分词语料上评估 P/R/F1")
+    eval_parser.add_argument("gold", help="每行一句、词间以空白分隔的 UTF-8 测试文件")
+
     # 交互式
     subparsers.add_parser("interactive", help="交互式分词")
 
@@ -225,7 +229,20 @@ def main():
         result = segment_sentence(args.text, model, vocab, device)
         print(f"分词结果: {result}")
     elif args.command == "file":
-        segment_file(args.input, args.output, model, vocab, device)
+        try:
+            count = segment_file(args.input, args.output, model, vocab, device)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"[INFO] {count} 句分词结果已写入: {args.output}")
+    elif args.command == "evaluate":
+        from train import evaluate_corpus
+
+        try:
+            metrics = evaluate_corpus(model, vocab, device, args.gold)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"完整测试集: {metrics['sentences']} 句, {metrics['characters']} 字")
+        print(f"Precision: {metrics['precision']:.4f}  Recall: {metrics['recall']:.4f}  F1: {metrics['f1']:.4f}")
     elif args.command == "test":
         run_builtin_tests(model, vocab, device)
     elif args.command == "interactive":

@@ -5,7 +5,6 @@ train.py — 训练脚本
 """
 
 import os
-import sys
 import time
 import argparse
 import torch
@@ -17,9 +16,7 @@ from dataset import (
     build_vocab_from_data,
     get_demo_data,
     SegmentationDataset,
-    Vocabulary,
     collate_fn,
-    TAG2ID,
     ID2TAG,
     bmes_to_words,
 )
@@ -86,12 +83,25 @@ def _words_to_spans(words):
     return spans
 
 
+def evaluate_corpus(model, vocab, device, test_file, batch_size=16):
+    """评估完整句子。按长度排序、限制批量，减少长句的注意力矩阵占用。"""
+    data = read_corpus(test_file)
+    if not data:
+        raise ValueError(f"测试集为空: {test_file}")
+    data.sort(key=lambda sample: len(sample[0]))
+    loader = DataLoader(
+        SegmentationDataset(data, vocab), batch_size=batch_size, collate_fn=collate_fn
+    )
+    metrics = evaluate_f1(model, loader, device)
+    return {**metrics, "sentences": len(data), "characters": sum(len(x) for x, _ in data)}
+
+
 # ======================== 训练循环 ========================
 
 def train(
     train_file: str = None,
     test_file: str = None,
-    model_dir: str = "checkpoints",
+    model_dir: str = "runs/default",
     epochs: int = 50,
     batch_size: int = 32,
     lr: float = 0.005,
@@ -103,8 +113,14 @@ def train(
     max_len: int = 200,
     device_str: str = "auto",
     val_ratio: float = 0.1,
+    seed: int = 42,
 ):
     """训练主函数。"""
+    if epochs < 1 or batch_size < 1 or max_len < 1 or not 0 < val_ratio < 1:
+        raise ValueError("训练轮数、批次大小和最大长度须为正数，验证集比例须在 (0, 1) 之间")
+    if test_file is not None and not os.path.isfile(test_file):
+        raise FileNotFoundError(f"测试集不存在: {test_file}")
+    torch.manual_seed(seed)
 
     if device_str == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -113,7 +129,7 @@ def train(
     print(f"[INFO] 使用设备: {device}")
 
     # ---- 加载数据 ----
-    if train_file and os.path.exists(train_file):
+    if train_file is not None:
         print(f"[INFO] 从文件加载训练语料: {train_file}")
         data = read_corpus(train_file)
     else:
@@ -121,6 +137,8 @@ def train(
         data = get_demo_data()
 
     print(f"[INFO] 共加载 {len(data)} 个训练句子")
+    if len(data) < 2:
+        raise ValueError("至少需要两句非空语料以划分训练集和验证集")
 
     # ---- 构建词表 ----
     vocab = build_vocab_from_data(data)
@@ -144,18 +162,6 @@ def train(
 
     print(f"[INFO] 训练集: {train_size} 句, 验证集: {val_size} 句")
 
-    # ---- 加载独立测试集 ----
-    test_loader = None
-    if test_file and os.path.exists(test_file):
-        print(f"[INFO] 加载独立测试集: {test_file}")
-        test_data = read_corpus(test_file)
-        print(f"[INFO] 测试集: {len(test_data)} 句")
-        test_dataset = SegmentationDataset(test_data, vocab, max_len=max_len)
-        test_loader = DataLoader(
-            test_dataset, batch_size=batch_size, shuffle=False,
-            collate_fn=collate_fn, num_workers=0,
-        )
-
     # ---- 建模 ----
     model = BiLSTMAttentionCRF(
         vocab_size=len(vocab),
@@ -177,7 +183,7 @@ def train(
 
     # ---- 训练 ----
     os.makedirs(model_dir, exist_ok=True)
-    best_f1 = 0.0
+    best_f1 = -1.0  # 首轮 F1 为 0 时也应保存本次模型
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -249,16 +255,16 @@ def train(
     print(f"{'='*60}")
 
     # ---- 在独立测试集上评估 ----
-    if test_loader is not None:
+    if test_file is not None:
         print("\n[INFO] 在独立测试集上评估最佳模型...")
         checkpoint = torch.load(
             os.path.join(model_dir, "best_model.pt"),
-            map_location=device, weights_only=False,
+            map_location=device, weights_only=True,
         )
         model.load_state_dict(checkpoint["model_state"])
-        test_metrics = evaluate_f1(model, test_loader, device)
+        test_metrics = evaluate_corpus(model, vocab, device, test_file, min(batch_size, 16))
         print(f"{'='*60}")
-        print(f"测试集结果:")
+        print(f"测试集结果 ({test_metrics['sentences']} 句, {test_metrics['characters']} 字):")
         print(f"  Precision: {test_metrics['precision']:.4f}")
         print(f"  Recall:    {test_metrics['recall']:.4f}")
         print(f"  F1:        {test_metrics['f1']:.4f}")
@@ -273,7 +279,8 @@ def main():
     parser = argparse.ArgumentParser(description="训练 BiLSTM-Attention-CRF 中文分词模型")
     parser.add_argument("--train_file", type=str, default=None, help="训练语料路径 (PKU/MSRA 格式)")
     parser.add_argument("--test_file", type=str, default=None, help="测试语料路径 (金标准分词)")
-    parser.add_argument("--model_dir", type=str, default="checkpoints", help="模型保存目录")
+    parser.add_argument("--model_dir", type=str, default="runs/default", help="模型保存目录")
+    parser.add_argument("--seed", type=int, default=42, help="PyTorch 随机种子")
     parser.add_argument("--epochs", type=int, default=50, help="训练轮数")
     parser.add_argument("--batch_size", type=int, default=32, help="批次大小")
     parser.add_argument("--lr", type=float, default=0.005, help="学习率")
@@ -282,7 +289,7 @@ def main():
     parser.add_argument("--num_layers", type=int, default=1, help="BiLSTM 层数")
     parser.add_argument("--num_heads", type=int, default=4, help="Self-Attention 头数")
     parser.add_argument("--dropout", type=float, default=0.3, help="Dropout 比率")
-    parser.add_argument("--max_len", type=int, default=200, help="最大序列长度")
+    parser.add_argument("--max_len", type=int, default=200, help="训练和验证的最大长度，独立测试集不截断")
     parser.add_argument("--device", type=str, default="auto", help="设备 (auto/cpu/cuda)")
     args = parser.parse_args()
 
@@ -300,6 +307,7 @@ def main():
         dropout=args.dropout,
         max_len=args.max_len,
         device_str=args.device,
+        seed=args.seed,
     )
 
 
