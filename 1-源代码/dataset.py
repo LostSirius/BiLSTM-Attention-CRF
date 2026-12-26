@@ -120,7 +120,7 @@ def read_corpus(filepath: str) -> List[Tuple[List[str], List[str]]]:
     返回 [(chars, tags), ...] 列表。
     """
     data = []
-    with open(filepath, "r", encoding="utf-8") as f:
+    with open(filepath, "r", encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:

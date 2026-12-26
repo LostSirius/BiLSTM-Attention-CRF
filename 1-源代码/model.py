@@ -61,17 +61,19 @@ class SelfAttention(nn.Module):
         K = self.W_k(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
         V = self.W_v(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
 
-        scores = torch.matmul(Q, K.transpose(-2, -1)) / self.scale
-
-        if mask is not None:
-            mask_expanded = mask.unsqueeze(1).unsqueeze(2)
-            scores = scores.masked_fill(mask_expanded == 0, -1e9)
-
-        attn_weights = torch.softmax(scores, dim=-1)
-        attn_raw = attn_weights
-        attn_weights = self.dropout(attn_weights)
-
-        context = torch.matmul(attn_weights, V)
+        # 普通预测不需要保存完整的 L × L 注意力矩阵。训练和 GUI 诊断
+        # 仍用显式计算，以便查看每个注意力头的权重。
+        valid = mask[:, None, None, :].bool() if mask is not None else None
+        if not self.training and not return_weights:
+            context = nn.functional.scaled_dot_product_attention(
+                Q, K, V, attn_mask=valid, dropout_p=0.0
+            )
+        else:
+            scores = torch.matmul(Q, K.transpose(-2, -1)) / self.scale
+            if valid is not None:
+                scores = scores.masked_fill(~valid, -1e9)
+            attn_raw = torch.softmax(scores, dim=-1)
+            context = torch.matmul(self.dropout(attn_raw), V)
         context = context.transpose(1, 2).contiguous().view(B, L, D)
 
         out = self.W_o(context)
@@ -235,6 +237,13 @@ class CRF(nn.Module):
         Returns:
             best_paths: List[List[int]]，每个样本的最优标签序列
         """
+        paths, _ = self.viterbi_with_scores(emissions, mask)
+        return paths
+
+    def viterbi_with_scores(
+        self, emissions: torch.Tensor, mask: torch.Tensor
+    ) -> Tuple[List[List[int]], torch.Tensor]:
+        """普通预测和 GUI 共享同一份路径回溯，分数包含终止转移。"""
         B, L, T = emissions.size()
 
         # 初始化：<START> 的得分为 0，其余为 -10000
@@ -244,47 +253,31 @@ class CRF(nn.Module):
         )
         score[:, self.start_tag] = 0.0
 
-        # 记录回溯指针
-        backpointers_list = []
+        if L == 0:
+            return [[] for _ in range(B)], self.transitions[self.stop_tag, self.start_tag].expand(B)
 
-        for t in range(L):
-            emit_t = torch.full(
-                (B, self.tagset_size), -10000.0,
-                dtype=emissions.dtype, device=emissions.device,
-            )
-            emit_t[:, :T] = emissions[:, t, :]
+        # 一次补齐虚拟标签。按时间步迭代，保留 batch 维度的并行计算。
+        padded = nn.functional.pad(emissions, (0, self.tagset_size - T), value=-10000.0)
+        valid = mask.bool()
+        backpointers = []
+        for emit, active in zip(padded.unbind(1), valid.unbind(1), strict=True):
+            candidate = score.unsqueeze(1) + self.transitions
+            best, previous = candidate.max(dim=2)
+            score = torch.where(active.unsqueeze(1), best + emit, score)
+            backpointers.append(previous)
 
-            # score[b][next][prev] = prev_score[b][prev] + trans[next][prev]
-            # 对 prev 维度取 max 得到到达每个 next_tag 的最优前驱
-            score_expand = score.unsqueeze(1)                          # (B, 1, tagset_size) → prev
-            next_score = score_expand + self.transitions.unsqueeze(0)  # (B, next, prev)
-
-            best_score, best_prev = next_score.max(dim=2)  # (B, tagset_size)
-            best_score = best_score + emit_t
-
-            backpointers_list.append(best_prev)
-
-            m = mask[:, t].unsqueeze(1)
-            score = best_score * m + score * (1 - m)
-
-        # 加上终止转移
-        score = score + self.transitions[self.stop_tag].unsqueeze(0)
-        best_score, best_last = score.max(dim=1)  # (B,)
-
-        # 回溯
-        lengths = mask.sum(dim=1).long()
+        scores, last = (score + self.transitions[self.stop_tag]).max(dim=1)
+        lengths = valid.sum(dim=1).tolist()
+        # 批量取回前驱，避免对每个字调用 .item() 触发设备同步。
+        predecessors = torch.stack(backpointers, dim=1).tolist()
         best_paths = []
-        for b in range(B):
-            seq_len = lengths[b].item()
-            path = [0] * seq_len
-            path[-1] = best_last[b].item()
-            for t in range(seq_len - 2, -1, -1):
-                path[t] = backpointers_list[t + 1][b, path[t + 1]].item()
-            # 过滤掉虚拟标签（理论上不应出现）
-            path = [p if p < self.num_tags else 0 for p in path]
+        for length, tag, row in zip(lengths, last.tolist(), predecessors, strict=True):
+            path = [0] * length
+            for t in range(length - 1, -1, -1):
+                path[t] = tag if tag < self.num_tags else 0
+                tag = row[t][tag]
             best_paths.append(path)
-
-        return best_paths
+        return best_paths, scores
 
 
 # ======================== BiLSTM-Attention-CRF 模型 ========================
@@ -373,7 +366,7 @@ class BiLSTMAttentionCRF(nn.Module):
         mask: torch.Tensor,
     ) -> List[List[int]]:
         """Viterbi 解码预测。"""
-        with torch.no_grad():
+        with torch.inference_mode():
             emissions = self._get_emissions(char_ids, mask)
             return self.crf.viterbi_decode(emissions, mask)
 
@@ -409,42 +402,11 @@ class BiLSTMAttentionCRF(nn.Module):
 
             emissions = self.hidden2tag(attn_out)
 
-            # Viterbi with score
-            B, L, T = emissions.size()
-            score = torch.full(
-                (B, self.crf.tagset_size), -10000.0,
-                dtype=emissions.dtype, device=emissions.device,
-            )
-            score[:, self.crf.start_tag] = 0.0
-            backpointers_list = []
-            for t in range(L):
-                emit_t = torch.full(
-                    (B, self.crf.tagset_size), -10000.0,
-                    dtype=emissions.dtype, device=emissions.device,
-                )
-                emit_t[:, :T] = emissions[:, t, :]
-                score_expand = score.unsqueeze(1)
-                next_score = score_expand + self.crf.transitions.unsqueeze(0)
-                best_score_val, best_prev = next_score.max(dim=2)
-                best_score_val = best_score_val + emit_t
-                backpointers_list.append(best_prev)
-                m = mask[:, t].unsqueeze(1)
-                score = best_score_val * m + score * (1 - m)
-            score = score + self.crf.transitions[self.crf.stop_tag].unsqueeze(0)
-            best_score_final, best_last = score.max(dim=1)
-
-            lengths = mask.sum(dim=1).long()
-            b = 0
-            seq_len = lengths[b].item()
-            path = [0] * seq_len
-            path[-1] = best_last[b].item()
-            for t in range(seq_len - 2, -1, -1):
-                path[t] = backpointers_list[t + 1][b, path[t + 1]].item()
-            path = [p if p < self.crf.num_tags else 0 for p in path]
-
+            paths, scores = self.crf.viterbi_with_scores(emissions, mask)
+            length = len(paths[0])
             return {
-                "tags": path,
-                "score": best_score_final[b].item(),
-                "attn_weights": attn_weights[b].cpu(),
-                "emissions": emissions[b, :seq_len, :].cpu(),
+                "tags": paths[0],
+                "score": scores[0].item(),
+                "attn_weights": attn_weights[0, :, :length, :length].cpu(),
+                "emissions": emissions[0, :length, :].cpu(),
             }

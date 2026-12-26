@@ -50,10 +50,14 @@ for words in seg.cut_many(["今天天气真好", "", "研究生命的起源"]):
 
 ## 文件处理与图形界面
 
-输入文件使用 UTF-8 编码，每行一句。输出保留空行，输入与输出必须是不同文件。
+输入文件使用 UTF-8 编码，每行一句，可带 BOM。输出保留空行，输入与输出必须是不同文件。程序会先在输出目录写入临时文件，全部处理成功后再替换目标文件。若输入编码错误或中途推理失败，之前的结果会保留。
 
 ```bash
 python predict.py file ../3-测试样例/pku_test.utf8 output.txt --batch-size 16
+
+# 将结果继续交给程序处理，保留原文中的斜杠
+python predict.py sentence "输入/输出" --json
+python predict.py file ../3-测试样例/pku_test.utf8 tokens.jsonl --jsonl
 
 # 逐句输入，或查看歧义和未登录词样例
 python predict.py interactive
@@ -64,6 +68,10 @@ python -m pip install -r requirements.txt
 python gui_app.py
 ```
 
+`sentence --json` 只向标准输出写一个 JSON 词列表。`file --jsonl` 在文件中每行写一个词列表，空行写成 `[]`。可直接对每行调用 `json.loads(line)`，无需猜测斜杠是词边界还是原文内容。
+
+文件模式按长度相近的句子组批，在写入前还原行序。默认每次只看 256 行，最多看 512 行。`cut_many` 仍按传入的批大小读取，适合需要尽快拿到第一批结果的场景。长句会减小实际批量，单句保留全文。普通推理调用 PyTorch 的缩放点积注意力，训练和图形界面保留显式权重计算，便于检查各个注意力头。
+
 ## 复核分词表现
 
 ```bash
@@ -71,7 +79,7 @@ python predict.py --device cpu evaluate data/pku_test_gold.utf8
 python predict.py --device cpu evaluate data/pku_test_gold.utf8 --json
 ```
 
-两条命令任选其一。评估要求每行一句、词间用空白分隔。程序逐句比较词的起止位置，汇总全语料的命中数后计算精确率、召回率和 F1。加 `--json` 后，标准输出只含 JSON，另附语料文件名、模型目录名、设备以及 Python 和 PyTorch 版本，便于保存并比较实验。
+两条命令任选其一。评估要求每行一句、词间用空白分隔。程序逐句比较词的起止位置，汇总全语料的命中数后计算精确率、召回率和 F1。加 `--json` 后，标准输出只含 JSON，另附语料文件名、模型目录名、设备、批大小以及 Python 和 PyTorch 版本，便于保存并比较实验。
 
 下表使用随附权重和 PKU（SIGHAN 2005）测试集，在 Python 3.12.7、PyTorch 2.7.0 和 CPU 上复核。两个口径使用相同的 1,944 个非空句子。
 
@@ -82,7 +90,7 @@ python predict.py --device cpu evaluate data/pku_test_gold.utf8 --json
 
 原有 192 句超过 200 字，截断会漏掉 16,137 字，还可能截断词。现在命令行、GUI 和训练后的独立测试都按完整句子评估。比较历史实验时请先核对评估范围，分数差异来自统计范围变化。
 
-运行 `python -m unittest -v` 可复核 BMES 转换、跨越第 200 字的词、分批预测、JSON 输出及文件保护。[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行这些测试，跳过训练和完整语料评估。
+运行 `python -m unittest -v` 可复核 BMES 转换、跨越第 200 字的词、分批预测、JSON 输出及文件保护。测试还会穷举短序列的所有路径核对 Viterbi 得分，并对照训练和推理两种注意力计算。[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行这些测试，跳过训练和完整语料评估。
 
 ## 自行训练
 

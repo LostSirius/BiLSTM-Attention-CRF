@@ -9,6 +9,7 @@ import os
 import platform
 from collections.abc import Iterable, Iterator
 from itertools import islice
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 import torch
@@ -66,7 +67,13 @@ def load_model(
 def _cut_batch(batch: list[str], model, vocab, device) -> list[list[str]]:
     """只填充非空句，避免向 LSTM 传入长度为零的序列。"""
     results = [[] for _ in batch]
-    active = [(i, list(text)) for i, text in enumerate(map(str.strip, batch)) if text]
+    active = []
+    for index, line in enumerate(batch):
+        if not isinstance(line, str):
+            raise TypeError("分词输入必须是字符串")
+        text = line.strip()
+        if text:
+            active.append((index, list(text)))
     if not active:
         return results
 
@@ -75,8 +82,10 @@ def _cut_batch(batch: list[str], model, vocab, device) -> list[list[str]]:
         for _, chars in active
     ]
     ids = pad_sequence(encoded, batch_first=True, padding_value=PAD_ID).to(device)
-    paths = model.predict(ids, ids.ne(PAD_ID).float())
+    paths = model.predict(ids, ids.ne(PAD_ID))
     for (index, chars), path in zip(active, paths, strict=True):
+        if len(path) != len(chars):
+            raise ValueError("模型返回的标签数与输入字符数不匹配")
         results[index] = bmes_to_words(chars, [ID2TAG[t] for t in path])
     return results
 
@@ -85,11 +94,36 @@ def _iter_tokens(sentences: Iterable[str], model, vocab, device,
                  batch_size: int) -> Iterator[list[str]]:
     source = iter(sentences)
     while batch := list(islice(source, batch_size)):
-        yield from _cut_batch(batch, model, vocab, device)
+        # 限制极端长句带来的填充量，不截断句子，也不拆分词边界。
+        if not all(isinstance(line, str) for line in batch):
+            raise TypeError("分词输入必须是字符串")
+        width = max(len(line.strip()) for line in batch)
+        size = max(1, min(batch_size, 8192 // max(1, width)))
+        if size == batch_size:
+            yield from _cut_batch(batch, model, vocab, device)
+        else:
+            for offset in range(0, len(batch), size):
+                yield from _cut_batch(batch[offset:offset + size], model, vocab, device)
+
+
+def _file_tokens(lines: Iterable[str], model, vocab, device,
+                 batch_size: int) -> Iterator[list[str]]:
+    """只在有界窗口内按长度组批，写回时还原原始行序。"""
+    source = iter(lines)
+    window = min(batch_size * 16, 512)
+    while block := list(islice(source, window)):
+        indices = sorted(range(len(block)), key=lambda i: len(block[i].strip()))
+        ordered = (block[i] for i in indices)
+        results = [[] for _ in block]
+        for index, words in zip(
+            indices, _iter_tokens(ordered, model, vocab, device, batch_size), strict=True
+        ):
+            results[index] = words
+        yield from results
 
 
 def _check_batch_size(batch_size: int) -> None:
-    if not isinstance(batch_size, int) or batch_size < 1:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size 必须为正整数")
 
 
@@ -105,7 +139,7 @@ class Segmenter:
 
     def cut_many(self, sentences: Iterable[str], batch_size: int = 16) -> Iterator[list[str]]:
         """按输入顺序逐句返回词列表，包括空句。"""
-        if isinstance(sentences, str):
+        if isinstance(sentences, (str, bytes)):
             raise TypeError("单个字符串请使用 cut，批量输入请传入字符串序列")
         _check_batch_size(batch_size)
         return _iter_tokens(sentences, self.model, self.vocab, self.device, batch_size)
@@ -132,18 +166,34 @@ def segment_file(
     device: torch.device,
     separator: str = "/",
     batch_size: int = 16,
+    *,
+    jsonl: bool = False,
 ) -> int:
-    """对输入文件逐行分词并写入输出文件。"""
+    """逐行分词。jsonl=True 时每行输出词列表，空行输出 []。"""
     if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
         raise ValueError("输入和输出必须是不同文件，以免覆盖原始文本")
     _check_batch_size(batch_size)
+    target = Path(output_path)
     count = 0
-    with open(input_path, "r", encoding="utf-8") as fin, \
-         open(output_path, "w", encoding="utf-8") as fout:
-        for words in _iter_tokens(fin, model, vocab, device, batch_size):
-            fout.write(separator.join(words) + "\n")
-            if words:
-                count += 1
+    temporary = None
+    try:
+        # 写到同一目录，整份输入成功后再替换。Windows 下先关闭文件句柄。
+        with open(input_path, "r", encoding="utf-8-sig") as fin, NamedTemporaryFile(
+            mode="w", dir=target.parent, prefix=".segment-", suffix=".tmp",
+            encoding="utf-8", delete=False,
+        ) as fout:
+            temporary = Path(fout.name)
+            for words in _file_tokens(fin, model, vocab, device, batch_size):
+                line = json.dumps(words, ensure_ascii=False) if jsonl else separator.join(words)
+                fout.write(line + "\n")
+                if words:
+                    count += 1
+            fout.flush()
+            os.fsync(fout.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return count
 
 
@@ -246,39 +296,48 @@ def main():
     # 单句预测
     sent_parser = subparsers.add_parser("sentence", help="单句预测")
     sent_parser.add_argument("text", type=str, help="待分词句子")
+    sent_parser.add_argument("--json", action="store_true", help="将词列表以 JSON 写入标准输出")
 
     # 文件预测
     file_parser = subparsers.add_parser("file", help="文件批量预测")
     file_parser.add_argument("input", type=str, help="输入文件路径")
     file_parser.add_argument("output", type=str, help="输出文件路径")
-    file_parser.add_argument("--batch-size", type=int, default=16, help="每批句数，默认 16")
+    file_parser.add_argument("--batch-size", type=int, default=16, help="每批最多处理的句数，默认 16")
+    file_parser.add_argument("--jsonl", action="store_true", help="输出 JSON Lines，每行一个词列表")
 
     # 内置测试
     subparsers.add_parser("test", help="运行内置测试样例")
 
     eval_parser = subparsers.add_parser("evaluate", help="在完整金标准分词语料上评估 P/R/F1")
     eval_parser.add_argument("gold", help="每行一句、词间以空白分隔的 UTF-8 测试文件")
+    eval_parser.add_argument("--batch-size", type=int, default=16, help="评估批大小，默认 16")
     eval_parser.add_argument("--json", action="store_true", help="将指标和运行环境以 JSON 写入标准输出")
 
     # 交互式
     subparsers.add_parser("interactive", help="交互式分词")
 
     args = parser.parse_args()
+    if getattr(args, "batch_size", 1) < 1:
+        parser.error("--batch-size 必须为正整数")
 
     try:
         model, vocab, device = load_model(args.model_dir, args.device)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    if args.command != "evaluate" or not args.json:
+    if not getattr(args, "json", False):
         print(f"[INFO] 模型已加载 (设备: {device}, 词表大小: {len(vocab)})")
 
     if args.command == "sentence":
-        result = segment_sentence(args.text, model, vocab, device)
-        print(f"分词结果: {result}")
+        if args.json:
+            words = _cut_batch([args.text], model, vocab, device)[0]
+            print(json.dumps(words, ensure_ascii=False))
+        else:
+            result = segment_sentence(args.text, model, vocab, device)
+            print(f"分词结果: {result}")
     elif args.command == "file":
         try:
             count = segment_file(args.input, args.output, model, vocab, device,
-                                 batch_size=args.batch_size)
+                                 batch_size=args.batch_size, jsonl=args.jsonl)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(f"[INFO] {count} 句分词结果已写入: {args.output}")
@@ -286,7 +345,7 @@ def main():
         from train import evaluate_corpus
 
         try:
-            metrics = evaluate_corpus(model, vocab, device, args.gold)
+            metrics = evaluate_corpus(model, vocab, device, args.gold, batch_size=args.batch_size)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         if args.json:
@@ -295,6 +354,7 @@ def main():
                 "corpus": Path(args.gold).name,
                 "model_dir": args.model_dir.resolve().name,
                 "device": str(device),
+                "batch_size": args.batch_size,
                 "python": platform.python_version(),
                 "torch": torch.__version__,
             }, indent=2))
