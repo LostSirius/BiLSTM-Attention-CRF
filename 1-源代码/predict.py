@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator
 from itertools import islice
 from tempfile import NamedTemporaryFile
 from pathlib import Path
+from typing import TypedDict
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -107,7 +108,7 @@ def _iter_tokens(sentences: Iterable[str], model, vocab, device,
 
 
 def _file_tokens(lines: Iterable[str], model, vocab, device,
-                 batch_size: int) -> Iterator[list[str]]:
+                 batch_size: int) -> Iterator[tuple[str, list[str]]]:
     """只在有界窗口内按长度组批，写回时还原原始行序。"""
     source = iter(lines)
     window = min(batch_size * 16, 512)
@@ -119,7 +120,26 @@ def _file_tokens(lines: Iterable[str], model, vocab, device,
             indices, _iter_tokens(ordered, model, vocab, device, batch_size), strict=True
         ):
             results[index] = words
-        yield from results
+        yield from zip(block, results, strict=True)
+
+
+class TokenSpan(TypedDict):
+    """以原文的 Python 字符索引标注词，区间左闭右开。"""
+
+    text: str
+    start: int
+    end: int
+
+
+def _spans(source: str, words: list[str]) -> list[TokenSpan]:
+    # 分词只去掉首尾空白。直接累加字符数，避免逐词搜索时误选重复词。
+    start = len(source) - len(source.lstrip())
+    spans: list[TokenSpan] = []
+    for word in words:
+        end = start + len(word)
+        spans.append({"text": word, "start": start, "end": end})
+        start = end
+    return spans
 
 
 def _check_batch_size(batch_size: int) -> None:
@@ -136,6 +156,10 @@ class Segmenter:
     def cut(self, text: str) -> list[str]:
         """返回词列表。首尾空白会被去掉，空句返回空列表。"""
         return _cut_batch([text], self.model, self.vocab, self.device)[0]
+
+    def cut_with_offsets(self, text: str) -> list[TokenSpan]:
+        """返回词及其在原字符串中的 [start, end) 字符区间。"""
+        return _spans(text, self.cut(text))
 
     def cut_many(self, sentences: Iterable[str], batch_size: int = 16) -> Iterator[list[str]]:
         """按输入顺序逐句返回词列表，包括空句。"""
@@ -168,8 +192,11 @@ def segment_file(
     batch_size: int = 16,
     *,
     jsonl: bool = False,
+    offsets: bool = False,
 ) -> int:
-    """逐行分词。jsonl=True 时每行输出词列表，空行输出 []。"""
+    """逐行分词。jsonl 输出词列表，offsets 输出带行内字符区间的 JSON 列表。"""
+    if jsonl and offsets:
+        raise ValueError("jsonl 和 offsets 只能选择一种输出格式")
     if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
         raise ValueError("输入和输出必须是不同文件，以免覆盖原始文本")
     _check_batch_size(batch_size)
@@ -183,8 +210,13 @@ def segment_file(
             encoding="utf-8", delete=False,
         ) as fout:
             temporary = Path(fout.name)
-            for words in _file_tokens(fin, model, vocab, device, batch_size):
-                line = json.dumps(words, ensure_ascii=False) if jsonl else separator.join(words)
+            for source, words in _file_tokens(fin, model, vocab, device, batch_size):
+                if offsets:
+                    line = json.dumps(_spans(source, words), ensure_ascii=False)
+                elif jsonl:
+                    line = json.dumps(words, ensure_ascii=False)
+                else:
+                    line = separator.join(words)
                 fout.write(line + "\n")
                 if words:
                     count += 1
@@ -296,14 +328,18 @@ def main():
     # 单句预测
     sent_parser = subparsers.add_parser("sentence", help="单句预测")
     sent_parser.add_argument("text", type=str, help="待分词句子")
-    sent_parser.add_argument("--json", action="store_true", help="将词列表以 JSON 写入标准输出")
+    sent_format = sent_parser.add_mutually_exclusive_group()
+    sent_format.add_argument("--json", action="store_true", help="将词列表以 JSON 写入标准输出")
+    sent_format.add_argument("--offsets", action="store_true", help="输出带原文字符起止位置的 JSON 词列表")
 
     # 文件预测
     file_parser = subparsers.add_parser("file", help="文件批量预测")
     file_parser.add_argument("input", type=str, help="输入文件路径")
     file_parser.add_argument("output", type=str, help="输出文件路径")
     file_parser.add_argument("--batch-size", type=int, default=16, help="每批最多处理的句数，默认 16")
-    file_parser.add_argument("--jsonl", action="store_true", help="输出 JSON Lines，每行一个词列表")
+    file_format = file_parser.add_mutually_exclusive_group()
+    file_format.add_argument("--jsonl", action="store_true", help="输出 JSON Lines，每行一个词列表")
+    file_format.add_argument("--offsets", action="store_true", help="输出 JSON Lines，标注每个词在该行的字符位置")
 
     # 内置测试
     subparsers.add_parser("test", help="运行内置测试样例")
@@ -324,20 +360,21 @@ def main():
         model, vocab, device = load_model(args.model_dir, args.device)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    if not getattr(args, "json", False):
+    if not (getattr(args, "json", False) or (args.command == "sentence" and args.offsets)):
         print(f"[INFO] 模型已加载 (设备: {device}, 词表大小: {len(vocab)})")
 
     if args.command == "sentence":
-        if args.json:
+        if args.json or args.offsets:
             words = _cut_batch([args.text], model, vocab, device)[0]
-            print(json.dumps(words, ensure_ascii=False))
+            result = _spans(args.text, words) if args.offsets else words
+            print(json.dumps(result, ensure_ascii=False))
         else:
             result = segment_sentence(args.text, model, vocab, device)
             print(f"分词结果: {result}")
     elif args.command == "file":
         try:
             count = segment_file(args.input, args.output, model, vocab, device,
-                                 batch_size=args.batch_size, jsonl=args.jsonl)
+                                 batch_size=args.batch_size, jsonl=args.jsonl, offsets=args.offsets)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(f"[INFO] {count} 句分词结果已写入: {args.output}")

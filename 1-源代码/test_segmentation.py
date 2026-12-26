@@ -51,6 +51,53 @@ class SegmentationTest(unittest.TestCase):
             self.assertEqual(list(seg.cut_many([])), [])
             load.assert_called_once()
 
+    def test_offsets_use_original_unicode_indices(self):
+        with patch("predict.load_model", return_value=(self.model, self.vocab, self.cpu)):
+            seg = Segmenter(device="cpu")
+        self.assertEqual(seg.cut_with_offsets("\t  "), [])
+        with patch.object(self.model, "predict", return_value=[[TAG2ID[t] for t in "BESBESSS"]]):
+            text = " \t同济/同济 🐈甲　"
+            spans = seg.cut_with_offsets(text)
+        self.assertEqual([(s["text"], s["start"], s["end"]) for s in spans], [
+            ("同济", 2, 4), ("/", 4, 5), ("同济", 5, 7),
+            (" ", 7, 8), ("🐈", 8, 9), ("甲", 9, 10),
+        ])
+        for span in spans:
+            self.assertEqual(text[span["start"]:span["end"]], span["text"])
+
+    def test_file_offsets_restore_original_lines_across_windows(self):
+        lines = ["", "   ", "\t甲/甲 ", "乙" * 56, "  🍵a\u0301", " 前  后"] * 14
+        self.source.write_bytes(("\r\n".join(lines)).encode("utf-8-sig"))
+        count = segment_file(self.source, self.target, self.model, self.vocab, self.cpu,
+                             batch_size=2, offsets=True)
+        self.assertEqual(count, sum(bool(line.strip()) for line in lines))
+        decoded = [json.loads(s) for s in self.target.read_text(encoding="utf-8").splitlines()]
+        for text, spans in zip(lines, decoded, strict=True):
+            start = len(text) - len(text.lstrip())
+            expected = [{"text": ch, "start": i, "end": i + 1}
+                        for i, ch in enumerate(text.strip(), start)]
+            self.assertEqual(spans, expected)
+
+    def test_cli_offsets_are_json(self):
+        out = io.StringIO()
+        with patch("sys.argv", ["predict.py", "sentence", "  好 ", "--offsets"]), \
+             redirect_stdout(out), patch("predict.load_model", return_value=(self.model, self.vocab, self.cpu)):
+            main()
+        self.assertEqual(json.loads(out.getvalue()), [{"text": "好", "start": 2, "end": 3}])
+
+    def test_incompatible_output_formats_fail_before_model_load_or_write(self):
+        with self.assertRaises(ValueError):
+            segment_file(self.source, self.target, self.model, self.vocab, self.cpu,
+                         jsonl=True, offsets=True)
+        self.assertFalse(self.target.exists())
+        for args in (["sentence", "甲", "--json"], ["file", "in", "out", "--jsonl"]):
+            with patch("sys.argv", ["predict.py", *args, "--offsets"]), \
+                 redirect_stderr(io.StringIO()), patch("predict.load_model") as load, \
+                 self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+            load.assert_not_called()
+
     def test_streaming_batches_preserve_order_and_empty_lines(self):
         with patch("predict.load_model", return_value=(self.model, self.vocab, self.cpu)):
             seg = Segmenter(device="cpu")

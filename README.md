@@ -48,6 +48,19 @@ for words in seg.cut_many(["今天天气真好", "", "研究生命的起源"]):
 - `cut_many` 接受字符串序列或逐行读取的文件对象。它默认每批处理 16 句，按原顺序逐句返回词列表。若句子较长，可将 `batch_size` 调小以节省内存。
 - 使用自己的模型时，传入 `Segmenter(model_dir="runs/pku", device="cpu")`。省略 `device` 时，有 CUDA 就使用 CUDA，否则使用 CPU。
 
+### 按原文位置高亮分词
+
+要给原文加标注，可以直接用每个词的起止位置切片。即使同一个词出现多次，也能分别定位。
+
+```python
+text = "  研究生命的起源"
+spans = seg.cut_with_offsets(text)
+print(spans[0])  # {'text': '研究', 'start': 2, 'end': 4}
+assert all(text[s["start"]:s["end"]] == s["text"] for s in spans)
+```
+
+`start` 从 0 开始，`end` 不包含在词内。索引按 Python 字符串的 Unicode 码点计算，前导空格计入位置。首尾空白不生成词，内部空白保留。转给 JavaScript 等使用 UTF-16 索引的程序时，请先换算含 emoji 等字符的偏移量。
+
 ## 文件处理与图形界面
 
 输入文件使用 UTF-8 编码，每行一句，可带 BOM。输出保留空行，输入与输出必须是不同文件。程序会先在输出目录写入临时文件，全部处理成功后再替换目标文件。若输入编码错误或中途推理失败，之前的结果会保留。
@@ -59,6 +72,10 @@ python predict.py file ../3-测试样例/pku_test.utf8 output.txt --batch-size 1
 python predict.py sentence "输入/输出" --json
 python predict.py file ../3-测试样例/pku_test.utf8 tokens.jsonl --jsonl
 
+# 同时保留词和原文位置
+python predict.py sentence "  研究生命的起源" --offsets
+python predict.py file ../3-测试样例/pku_test.utf8 spans.jsonl --offsets
+
 # 逐句输入，或查看歧义和未登录词样例
 python predict.py interactive
 python predict.py test
@@ -69,6 +86,8 @@ python gui_app.py
 ```
 
 `sentence --json` 只向标准输出写一个 JSON 词列表。`file --jsonl` 在文件中每行写一个词列表，空行写成 `[]`。可直接对每行调用 `json.loads(line)`，无需猜测斜杠是词边界还是原文内容。
+
+`--offsets` 单独使用。单句输出 JSON 数组，文件输出 JSON Lines，每行的位置都从 0 重新计算，文件起始的 BOM 和行尾换行符不计入位置，空行输出 `[]`。两种模式的词对象都含 `text`、`start`、`end` 三个字段。
 
 文件模式按长度相近的句子组批，在写入前还原行序。默认每次只看 256 行，最多看 512 行。`cut_many` 仍按传入的批大小读取，适合需要尽快拿到第一批结果的场景。长句会减小实际批量，单句保留全文。普通推理调用 PyTorch 的缩放点积注意力，训练和图形界面保留显式权重计算，便于检查各个注意力头。
 
@@ -90,7 +109,7 @@ python predict.py --device cpu evaluate data/pku_test_gold.utf8 --json
 
 原有 192 句超过 200 字，截断会漏掉 16,137 字，还可能截断词。现在命令行、GUI 和训练后的独立测试都按完整句子评估。比较历史实验时请先核对评估范围，分数差异来自统计范围变化。
 
-运行 `python -m unittest -v` 可复核 BMES 转换、跨越第 200 字的词、分批预测、JSON 输出及文件保护。测试还会穷举短序列的所有路径核对 Viterbi 得分，并对照训练和推理两种注意力计算。[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行这些测试，跳过训练和完整语料评估。
+运行 `python -m unittest -v` 可复核 BMES 转换、跨越第 200 字的词、分批预测、Unicode 字符区间、JSON 输出及文件保护。测试还会穷举短序列的所有路径核对 Viterbi 得分，并对照训练和推理两种注意力计算。[GitHub Actions](.github/workflows/ci.yml) 在推送和拉取请求时检查 Python 语法并运行这些测试，跳过训练和完整语料评估。
 
 ## 自行训练
 
